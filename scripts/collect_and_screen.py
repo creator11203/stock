@@ -18,37 +18,46 @@ HEADERS = {
     "Referer": "https://finance.naver.com/",
 }
 
+LOOKBACK_DAYS = 30
+MAX_WORKERS = 6
+
 
 def fetch_market_tickers(sosok: int, market_name: str) -> list[tuple[str, str, str]]:
     """sosok=0: KOSPI, sosok=1: KOSDAQ"""
     tickers: list[tuple[str, str, str]] = []
-    seen = set()
+    seen: set[str] = set()
 
-    for page in range(1, 60):
+    for page in range(1, 65):
         url = f"https://finance.naver.com/sise/sise_market_sum.naver?sosok={sosok}&page={page}"
         try:
             res = requests.get(url, headers=HEADERS, timeout=15)
-            res.raise_for_status()
             html = res.content.decode("euc-kr", errors="replace")
-        except Exception:
+            if page == 1:
+                print(f"[DEBUG] {market_name} p1 status={res.status_code} len={len(html)}")
+            res.raise_for_status()
+        except Exception as exc:
+            print(f"[WARN] {market_name} page {page} fetch failed: {exc}")
             break
 
-        matches = re.findall(r'href="/item/main\.naver\?code=(\d{6})"[^>]*>([^<]+)</a>', html)
+        matches = re.findall(r'code=(\d{6})["\'][^>]*>([^<]+)</a>', html)
         if not matches:
+            if page == 1:
+                print(f"[WARN] {market_name} p1 snippet={html[:200]!r}")
             break
 
-        added_this_page = 0
+        added = 0
         for code, name in matches:
             name = name.strip()
-            if code not in seen:
+            if code not in seen and name:
                 seen.add(code)
                 tickers.append((code, name, market_name))
-                added_this_page += 1
+                added += 1
 
-        if added_this_page == 0:
+        if added == 0:
             break
         time.sleep(0.08)
 
+    print(f"[INFO] {market_name} tickers: {len(tickers)}")
     return tickers
 
 
@@ -67,7 +76,7 @@ def parse_sise_rows(text: str):
 
 
 def fetch_naver_daily(code: str, count: int = 340) -> pd.DataFrame:
-    start_date = (datetime.now() - timedelta(days=520)).strftime("%Y%m%d")
+    start_date = (datetime.now() - timedelta(days=540)).strftime("%Y%m%d")
     end_date = datetime.now().strftime("%Y%m%d")
     url = (
         "https://api.finance.naver.com/siseJson.naver"
@@ -104,7 +113,7 @@ def fetch_naver_daily(code: str, count: int = 340) -> pd.DataFrame:
     return pd.DataFrame()
 
 
-def check_signal(df: pd.DataFrame, lookback_days: int = 30):
+def check_signal(df: pd.DataFrame, lookback_days: int = LOOKBACK_DAYS):
     if len(df) < 250:
         return None
     df = df.copy()
@@ -183,13 +192,15 @@ def process_one(ticker: tuple[str, str, str]):
 def main():
     universe = fetch_market_tickers(0, "KOSPI") + fetch_market_tickers(1, "KOSDAQ")
     print(f"Universe loaded: {len(universe)}")
+    if not universe:
+        print("[ERROR] Universe is empty. Keeping existing data/screener.json.")
+        return
 
-    # 이전 실행에서 남은 포착 종목 캔들 정리
     for old_file in CANDLES_DIR.glob("*.json"):
         old_file.unlink()
 
     items = []
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         futures = [pool.submit(process_one, t) for t in universe]
         for fut in as_completed(futures):
             res = fut.result()
