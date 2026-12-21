@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>KR Stock Screener</title>
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; background: #0f1115; color: #e6e8ec; }
+    .wrap { display: grid; grid-template-columns: 320px 1fr; height: 100vh; }
+    .side { border-right: 1px solid #242933; padding: 16px; overflow: auto; }
+    .main { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .item { padding: 10px 12px; border: 1px solid #242933; border-radius: 8px; margin-bottom: 8px; cursor: pointer; }
+    .item.active { border-color: #4f8cff; background: #182235; }
+    #chart { flex: 1; min-height: 420px; border: 1px solid #242933; border-radius: 8px; }
+    .meta { font-size: 13px; color: #9aa4b2; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <aside class="side">
+      <h3 style="margin-top:0">조건 포착 종목</h3>
+      <div id="updated" class="meta" style="margin-bottom:12px">로딩 중...</div>
+      <div id="list"></div>
+    </aside>
+    <main class="main">
+      <div id="header">종목을 선택하세요</div>
+      <div id="chart"></div>
+    </main>
+  </div>
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+  <script>
+    const chartEl = document.getElementById('chart');
+    const chart = LightweightCharts.createChart(chartEl, {
+      layout: { background: { color: '#0f1115' }, textColor: '#e6e8ec' },
+      grid: { vertLines: { color: '#1b202a' }, horzLines: { color: '#1b202a' } },
+      width: chartEl.clientWidth,
+      height: chartEl.clientHeight,
+    });
+    const candleSeries = chart.addCandlestickSeries();
+    let supportLine = null;
+
+    async function loadScreener() {
+      const res = await fetch('../data/screener.json?t=' + Date.now());
+      const data = await res.json();
+      document.getElementById('updated').textContent = '갱신: ' + (data.updated_at || '-');
+      const listEl = document.getElementById('list');
+      listEl.innerHTML = '';
+
+      (data.items || []).forEach((item, idx) => {
+        const div = document.createElement('div');
+        div.className = 'item' + (idx === 0 ? ' active' : '');
+        div.innerHTML = `<strong>${item.name}</strong> (${item.code})<div class="meta">기준봉 ${item.signal_date} · +${item.gain_pct}% · 지지 ${Number(item.support_price).toLocaleString()}</div>`;
+        div.onclick = () => selectItem(item, div);
+        listEl.appendChild(div);
+        if (idx === 0) selectItem(item, div);
+      });
+    }
+
+    async function selectItem(item, el) {
+      document.querySelectorAll('.item').forEach(n => n.classList.remove('active'));
+      if (el) el.classList.add('active');
+      document.getElementById('header').innerHTML =
+        `<strong>${item.name} (${item.code})</strong> · 종가 ${Number(item.close).toLocaleString()} · 240일선 ${Number(item.ma240).toLocaleString()} · 1/3 지지선 ${Number(item.support_price).toLocaleString()}`;
+
+      if (supportLine) {
+        candleSeries.removePriceLine(supportLine);
+        supportLine = null;
+      }
+      supportLine = candleSeries.createPriceLine({
+        price: Number(item.support_price),
+        color: '#f59e0b',
+        lineWidth: 2,
+        lineStyle: LightweightCharts.LineStyle.Dashed,
+        title: '1/3 지지',
+      });
+
+      try {
+        const r = await fetch(`../data/candles/${item.code}.json?t=${Date.now()}`);
+        if (r.ok) {
+          const candles = await r.json();
+          candleSeries.setData(candles);
+          chart.timeScale().fitContent();
+        }
+      } catch (_) {}
+    }
+
+    window.addEventListener('resize', () => {
+      chart.applyOptions({ width: chartEl.clientWidth, height: chartEl.clientHeight });
+    });
+    loadScreener();
+  </script>
+</body>
+</html>
