@@ -1,6 +1,8 @@
 import ast
 import json
+import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import pandas as pd
@@ -16,18 +18,38 @@ HEADERS = {
     "Referer": "https://finance.naver.com/",
 }
 
-UNIVERSE = [
-    ("005930", "삼성전자"),
-    ("000660", "SK하이닉스"),
-    ("373220", "LG에너지솔루션"),
-    ("207940", "삼성바이오로직스"),
-    ("005380", "현대차"),
-    ("000270", "기아"),
-    ("068270", "셀트리온"),
-    ("035420", "NAVER"),
-    ("035720", "카카오"),
-    ("006400", "삼성SDI"),
-]
+
+def fetch_market_tickers(sosok: int, market_name: str) -> list[tuple[str, str, str]]:
+    """sosok=0: KOSPI, sosok=1: KOSDAQ"""
+    tickers: list[tuple[str, str, str]] = []
+    seen = set()
+
+    for page in range(1, 60):
+        url = f"https://finance.naver.com/sise/sise_market_sum.naver?sosok={sosok}&page={page}"
+        try:
+            res = requests.get(url, headers=HEADERS, timeout=15)
+            res.raise_for_status()
+            html = res.content.decode("euc-kr", errors="replace")
+        except Exception:
+            break
+
+        matches = re.findall(r'href="/item/main\.naver\?code=(\d{6})"[^>]*>([^<]+)</a>', html)
+        if not matches:
+            break
+
+        added_this_page = 0
+        for code, name in matches:
+            name = name.strip()
+            if code not in seen:
+                seen.add(code)
+                tickers.append((code, name, market_name))
+                added_this_page += 1
+
+        if added_this_page == 0:
+            break
+        time.sleep(0.08)
+
+    return tickers
 
 
 def parse_sise_rows(text: str):
@@ -44,7 +66,7 @@ def parse_sise_rows(text: str):
         return []
 
 
-def fetch_naver_daily(code: str, count: int = 360) -> pd.DataFrame:
+def fetch_naver_daily(code: str, count: int = 340) -> pd.DataFrame:
     start_date = (datetime.now() - timedelta(days=520)).strftime("%Y%m%d")
     end_date = datetime.now().strftime("%Y%m%d")
     url = (
@@ -52,18 +74,12 @@ def fetch_naver_daily(code: str, count: int = 360) -> pd.DataFrame:
         f"?symbol={code}&requestType=1&startTime={start_date}&endTime={end_date}&timeframe=day"
     )
 
-    last_err = None
     for attempt in range(2):
         try:
             res = requests.get(url, headers=HEADERS, timeout=15)
             res.raise_for_status()
-            raw_bytes = res.content
-            try:
-                text = raw_bytes.decode("euc-kr")
-            except UnicodeDecodeError:
-                text = raw_bytes.decode("utf-8", errors="replace")
-
-            rows = parse_sise_rows(text)
+            raw = res.content.decode("euc-kr", errors="replace")
+            rows = parse_sise_rows(raw)
             if len(rows) <= 1:
                 return pd.DataFrame()
 
@@ -82,11 +98,10 @@ def fetch_naver_daily(code: str, count: int = 360) -> pd.DataFrame:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
             df = df.dropna(subset=["date", "open", "high", "low", "close"]).reset_index(drop=True)
             return df.tail(count).reset_index(drop=True)
-        except Exception as exc:
-            last_err = exc
-            time.sleep(0.8 * (attempt + 1))
+        except Exception:
+            time.sleep(0.5 * (attempt + 1))
 
-    raise RuntimeError(f"fetch failed for {code}: {last_err}")
+    return pd.DataFrame()
 
 
 def check_signal(df: pd.DataFrame, lookback_days: int = 30):
@@ -114,7 +129,7 @@ def check_signal(df: pd.DataFrame, lookback_days: int = 30):
         if not broke_240:
             continue
 
-        # 2. 기준봉 이후 1/3 지점 이탈 없이 유지 (하단 기준 1/3 종가 기준)
+        # 2. 기준봉 이후 1/3 지점 이탈 없이 유지
         support_price = row["open"] + (row["close"] - row["open"]) / 3.0
         after = df.iloc[idx + 1 :]
         if len(after) > 0 and (after["close"] < support_price).any():
@@ -133,51 +148,72 @@ def check_signal(df: pd.DataFrame, lookback_days: int = 30):
     return None
 
 
-def main():
-    items = []
-    ok_count = 0
-    for code, name in UNIVERSE:
-        try:
-            df = fetch_naver_daily(code)
-            if df.empty:
-                continue
-            ok_count += 1
+def build_candles(df: pd.DataFrame) -> list[dict]:
+    candles = []
+    for _, r in df.tail(260).iterrows():
+        d = str(r["date"]).strip()
+        t = f"{d[:4]}-{d[4:6]}-{d[6:8]}" if len(d) == 8 else d
+        candles.append(
+            {
+                "time": t,
+                "open": float(r["open"]),
+                "high": float(r["high"]),
+                "low": float(r["low"]),
+                "close": float(r["close"]),
+                "volume": float(r["volume"]),
+            }
+        )
+    return candles
 
-            candles = []
-            for _, r in df.tail(260).iterrows():
-                d = str(r["date"]).strip()
-                t = f"{d[:4]}-{d[4:6]}-{d[6:8]}" if len(d) == 8 else d
-                candles.append(
-                    {
-                        "time": t,
-                        "open": float(r["open"]),
-                        "high": float(r["high"]),
-                        "low": float(r["low"]),
-                        "close": float(r["close"]),
-                        "volume": float(r["volume"]),
-                    }
-                )
-            (CANDLES_DIR / f"{code}.json").write_text(
+
+def process_one(ticker: tuple[str, str, str]):
+    code, name, market = ticker
+    df = fetch_naver_daily(code)
+    if df.empty:
+        return None
+    sig = check_signal(df)
+    if not sig:
+        return None
+    return (
+        {"code": code, "name": name, "market": market, **sig},
+        build_candles(df),
+    )
+
+
+def main():
+    universe = fetch_market_tickers(0, "KOSPI") + fetch_market_tickers(1, "KOSDAQ")
+    print(f"Universe loaded: {len(universe)}")
+
+    # 이전 실행에서 남은 포착 종목 캔들 정리
+    for old_file in CANDLES_DIR.glob("*.json"):
+        old_file.unlink()
+
+    items = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(process_one, t) for t in universe]
+        for fut in as_completed(futures):
+            res = fut.result()
+            if not res:
+                continue
+            item, candles = res
+            items.append(item)
+            (CANDLES_DIR / f"{item['code']}.json").write_text(
                 json.dumps(candles, ensure_ascii=False), encoding="utf-8"
             )
 
-            sig = check_signal(df)
-            if sig:
-                items.append({"code": code, "name": name, **sig})
-            time.sleep(0.25)
-        except Exception as exc:
-            print(f"[WARN] {code} {name}: {exc}")
+    items.sort(key=lambda x: (x["signal_date"], x["gain_pct"]), reverse=True)
 
     kst = timezone(timedelta(hours=9))
     out = {
         "updated_at": datetime.now(kst).isoformat(timespec="seconds"),
-        "fetched_count": ok_count,
+        "scanned_count": len(universe),
+        "matched_count": len(items),
         "items": items,
     }
     (DATA_DIR / "screener.json").write_text(
         json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    print(f"Done. Fetched: {ok_count}/{len(UNIVERSE)}, Matched: {len(items)}")
+    print(f"Done. Scanned: {len(universe)}, Matched: {len(items)}")
 
 
 if __name__ == "__main__":
