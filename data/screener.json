@@ -1,6 +1,37 @@
-{
-  "updated_at": "2026-12-21T18:11:52+09:00",
-  "scanned_count": 0,
-  "matched_count": 0,
-  "items": []
-}
+def fetch_market_tickers(sosok: int, market_name: str) -> list[tuple[str, str, str]]:
+    """sosok=0: KOSPI, sosok=1: KOSDAQ"""
+    tickers: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+
+    for page in range(1, 65):
+        url = f"https://finance.naver.com/sise/sise_market_sum.naver?sosok={sosok}&page={page}"
+        try:
+            res = requests.get(url, headers=HEADERS, timeout=15)
+            html = res.content.decode("euc-kr", errors="replace")
+            if page == 1:
+                print(f"[DEBUG] {market_name} p1 status={res.status_code} len={len(html)}")
+            res.raise_for_status()
+        except Exception as exc:
+            print(f"[WARN] {market_name} page {page} fetch failed: {exc}")
+            break
+
+        matches = re.findall(r'code=(\d{6})["\'][^>]*>([^<]+)</a>', html)
+        if not matches:
+            if page == 1:
+                print(f"[WARN] {market_name} p1 snippet={html[:200]!r}")
+            break
+
+        added = 0
+        for code, name in matches:
+            name = name.strip()
+            if code not in seen and name:
+                seen.add(code)
+                tickers.append((code, name, market_name))
+                added += 1
+
+        if added == 0:
+            break
+        time.sleep(0.08)
+
+    print(f"[INFO] {market_name} tickers: {len(tickers)}")
+    return tickers
